@@ -1,9 +1,20 @@
 #!/usr/bin/env python
 
 from __future__ import print_function
+import os
 import sys
-from StringIO import StringIO
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+try:
+    from io import BytesIO as StringIO
+except ImportError:  # Python 2
+    from StringIO import StringIO
+
 from Registry import Registry, RegistryLog
+
+atomic = "--atomic" in sys.argv[1:]
+cli_args = [arg for arg in sys.argv[1:] if arg != "--atomic"]
 
 def print_test_testAAAA_testBBBB(reg):
     try:
@@ -22,13 +33,14 @@ def print_test_fdenytsconnections(reg):
     val = reg.root().find_key('ControlSet001\\Control\\Terminal Server').value('fDenyTSConnections').value()
     print('fDenyTSConnections = ' + str(val))
 
-if len(sys.argv) != 4:
+if len(cli_args) != 3:
     print('You need to specify 3 files to test!')
+    print('Usage: TransactionLogFiles.py [--atomic] PRIMARY LOG1 LOG2')
     sys.exit(255)
 
-primary_filepath = sys.argv[1]
-log1_filepath = sys.argv[2]
-log2_filepath = sys.argv[3]
+primary_filepath = cli_args[0]
+log1_filepath = cli_args[1]
+log2_filepath = cli_args[2]
 
 primary = StringIO()
 with open(primary_filepath, 'rb') as f:
@@ -61,6 +73,16 @@ apply_first = False
 apply_second = False
 logs_count = 0
 
+print('Atomic HvLE commit mode: ' + str(atomic))
+
+recovery_kwargs = {'atomic': True} if atomic else {}
+
+def next_sequence(sequence):
+    if atomic:
+        from ctypes import c_uint32
+        return c_uint32(sequence + 1).value
+    return sequence + 1
+
 if log1.is_eligible_log():
     logs_count += 1
     apply_first = True
@@ -73,11 +95,11 @@ print('Eligible log files count: ' + str(logs_count))
 if logs_count == 1:
     if apply_first:
         print('Applying the first log')
-        seqnum = log1.recover_hive()
+        seqnum = log1.recover_hive(**recovery_kwargs)
         print('Finishing with sequence number = ' + str(seqnum))
     elif apply_second:
         print('Applying the second log')
-        seqnum = log2.recover_hive()
+        seqnum = log2.recover_hive(**recovery_kwargs)
         print('Finishing with sequence number = ' + str(seqnum))
     else:
         print('Bug!')
@@ -85,26 +107,26 @@ elif logs_count == 2:
     first_then_second = log1.is_starting_log(log2)
     if (not r.recover_header) and first_then_second:
         print('Applying the first log')
-        seqnum = log1.recover_hive()
+        seqnum = log1.recover_hive(**recovery_kwargs)
         print('Finishing with sequence number = ' + str(seqnum))
         print('Applying the second log')
-        seqnum = log2.recover_hive_continue(seqnum + 1)
+        seqnum = log2.recover_hive_continue(next_sequence(seqnum), **recovery_kwargs)
         print('Finishing with sequence number = ' + str(seqnum))
     elif (not r.recover_header):
         print('Applying the second log')
-        seqnum = log2.recover_hive()
+        seqnum = log2.recover_hive(**recovery_kwargs)
         print('Finishing with sequence number = ' + str(seqnum))
         print('Applying the first log')
-        seqnum = log1.recover_hive_continue(seqnum + 1)
+        seqnum = log1.recover_hive_continue(next_sequence(seqnum), **recovery_kwargs)
         print('Finishing with sequence number = ' + str(seqnum))
     else:
         if first_then_second:
             print('Applying the second log')
-            seqnum = log2.recover_hive()
+            seqnum = log2.recover_hive(**recovery_kwargs)
             print('Finishing with sequence number = ' + str(seqnum))
         else:
             print('Applying the first log')
-            seqnum = log1.recover_hive()
+            seqnum = log1.recover_hive(**recovery_kwargs)
             print('Finishing with sequence number = ' + str(seqnum))
 
 primary.seek(0)

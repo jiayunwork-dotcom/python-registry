@@ -95,6 +95,13 @@ DEVPROP_MASK_TYPE = 0x00000FFF
 # This named tuple describes the recovery operations to be performed on a hive.
 RecoveryStatus = namedtuple('RecoveryStatus', ['recover_header', 'recover_data'])
 
+# A validated dirty page write belonging to exactly one HvLE commit unit.
+# `data_offset` is absolute in the log buffer; `target_offset` is relative to
+# the primary file's first HBIN block.
+DirtyPageWrite = namedtuple('DirtyPageWrite', [
+    'index', 'reference_offset', 'data_offset', 'target_offset', 'size'
+])
+
 
 def parse_timestamp(ticks, resolution, epoch, mode=decimal.ROUND_HALF_EVEN):
     """
@@ -1849,20 +1856,108 @@ class HvLEBlock(RegistryBlock):
         """
         return self.marvin32_hash(self._buf[self._offset:self._offset+32])
 
+    def validation_error(self):
+        """
+        Validate this log entry and its complete dirty-page table.
+
+        Return None when the entry may be used as one commit unit, otherwise
+        return a short human-readable reason.  Unlike the older page
+        generator, this check never allows a page to run into the next HvLE or
+        past the entry's hbins_size.
+        """
+        try:
+            size = self.size()
+            if size <= LOG_ENTRY_SIZE_HEADER or size % LOG_ENTRY_SIZE_ALIGNMENT != 0:
+                return "invalid HvLE size"
+
+            end_offset = self._offset + size
+            if self._offset < 0 or end_offset > len(self._buf):
+                return "HvLE extends beyond the log buffer"
+
+            if self.hbins_size() % 0x1000 != 0:
+                return "invalid hbins_size alignment"
+
+            if self.hash_2() != self.calculate_hash_2() or self.hash_1() != self.calculate_hash_1():
+                return "invalid HvLE hash"
+
+            dirty_pages_count = self.dirty_pages_count()
+            table_size = 8 * dirty_pages_count
+            if LOG_ENTRY_SIZE_HEADER + table_size > size:
+                return "dirty page reference table extends beyond the HvLE"
+
+            table_offset = self._offset + LOG_ENTRY_SIZE_HEADER
+            data_cursor = table_offset + table_size
+            intervals = []
+
+            for index in range(dirty_pages_count):
+                reference_offset = table_offset + 8 * index
+                target_offset = struct.unpack_from(str("<I"), self._buf,
+                                                  reference_offset)[0]
+                page_size = struct.unpack_from(str("<I"), self._buf,
+                                               reference_offset + 4)[0]
+
+                if page_size == 0:
+                    return "dirty page has zero size"
+
+                data_end = data_cursor + page_size
+                if data_end > end_offset:
+                    return "dirty page payload extends beyond the HvLE"
+
+                target_end = target_offset + page_size
+                if target_end > self.hbins_size():
+                    return "dirty page target extends beyond hbins_size"
+
+                intervals.append((target_offset, target_end, index))
+                data_cursor = data_end
+
+            intervals.sort()
+            for previous, current in zip(intervals, intervals[1:]):
+                if current[0] < previous[1]:
+                    return "overlapping dirty pages in HvLE"
+
+            return None
+        except (struct.error, IndexError) as exc:
+            return "truncated or unreadable HvLE: %s" % (exc,)
+
     def validate_log_entry(self):
         """
-        Check if this log entry is valid.
+        Check if this log entry is valid and all of its dirty pages are safe.
         """
-        if (self.size() <= LOG_ENTRY_SIZE_HEADER) or (self.size() % LOG_ENTRY_SIZE_ALIGNMENT != 0):
-            return False
+        return self.validation_error() is None
 
-        if self.hbins_size() % 0x1000 != 0:
-            return False
+    def commit_plan(self):
+        """
+        Return the validated dirty-page writes for this HvLE.
 
-        if self.hash_2() != self.calculate_hash_2() or self.hash_1() != self.calculate_hash_1():
-            return False
+        The returned plan is the only set of pages that an atomic recovery may
+        write for this entry.  Raise ParseException when validation fails.
+        """
+        error = self.validation_error()
+        if error is not None:
+            raise ParseException(error)
 
-        return True
+        size = self.size()
+        dirty_pages_count = self.dirty_pages_count()
+        table_offset = self._offset + LOG_ENTRY_SIZE_HEADER
+        data_offset = table_offset + 8 * dirty_pages_count
+        plan = []
+
+        for index in range(dirty_pages_count):
+            reference_offset = table_offset + 8 * index
+            target_offset = struct.unpack_from(str("<I"), self._buf,
+                                               reference_offset)[0]
+            page_size = struct.unpack_from(str("<I"), self._buf,
+                                           reference_offset + 4)[0]
+            plan.append(DirtyPageWrite(
+                index=index,
+                reference_offset=reference_offset,
+                data_offset=data_offset,
+                target_offset=target_offset,
+                size=page_size,
+            ))
+            data_offset += page_size
+
+        return plan
 
     def hive_flags(self):
         """
@@ -1909,13 +2004,22 @@ class HvLEBlock(RegistryBlock):
     def dirty_pages_with_references(self):
         """
         Get a generator that yields tuples with a DirtyPageReference and a DirtyPage.
+
+        The generator is built from the same validated commit plan used by
+        atomic recovery; an invalid entry raises ParseException instead of
+        yielding a truncated page or borrowing bytes from the next HvLE.
         """
-        current_offset = self.first_dirty_page_offset()
-        for dirty_page_reference in self.dirty_pages_references():
-            current_size = dirty_page_reference.size()
-            dirty_page = DirtyPage(self._buf, current_offset, current_size, self)
+        for planned_page in self.commit_plan():
+            dirty_page_reference = DirtyPageReference(
+                self._buf, planned_page.reference_offset, self
+            )
+            dirty_page = DirtyPage(
+                self._buf,
+                planned_page.data_offset,
+                planned_page.size,
+                self,
+            )
             yield (dirty_page_reference, dirty_page)
-            current_offset += dirty_page_reference.size()
 
     def has_next(self):
         """
